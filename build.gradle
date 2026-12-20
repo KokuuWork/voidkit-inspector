@@ -16,7 +16,7 @@ plugins {
 
 group = 'org.voidkit'
 // 与 voidkit 套件其余模块同一规格：<mod>-0.1.0-beta.1+mc<版本>-<加载器>.jar
-version = '0.1.0-beta.1'
+version = '0.1.0-beta.2'
 
 base { archivesName = 'voidkit_inspector' }
 
@@ -245,3 +245,7 @@ jar {
         ])
     }
 }
+
+// 物品快照测试使用和生产代码一致的 NBT 映射与注册表依赖。
+sourceSets.test.compileClasspath += sourceSets.main.compileClasspath
+sourceSets.test.runtimeClasspath += sourceSets.main.compileClasspath

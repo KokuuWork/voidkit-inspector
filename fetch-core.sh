@@ -2,13 +2,13 @@
 # 从 voidkit 仓库的 GitHub Release 下载 voidkit_core 前置 jar 到 libs/
 #
 # 用法：
-#   ./fetch-core.sh                          # 默认 0.1.0-beta.1 / mc1.21.1 / neoforge
-#   ./fetch-core.sh 0.1.0-beta.1 forge       # 指定模组版本 + 加载器
-#   ./fetch-core.sh 0.1.0-beta.1 1.21.1 forge  # 模组版本 + MC 版本 + 加载器
+#   ./fetch-core.sh                          # 默认 0.1.0-beta.5 / mc1.21.1 / neoforge
+#   ./fetch-core.sh 0.1.0-beta.5 forge       # 指定模组版本 + 加载器
+#   ./fetch-core.sh 0.1.0-beta.5 1.21.1 forge  # 模组版本 + MC 版本 + 加载器
 #
 # ⚠️ 两个必须注意的事实（都踩过）：
-#   1. core 的 release tag 是 **0.1.0-beta.1**，**没有 `v` 前缀**。
-#      `gh release download v0.1.0-beta.1` 会报 "release not found"。
+#   1. core 的 release tag 是 **0.1.0-beta.5**，**没有 `v` 前缀**。
+#      `gh release download v0.1.0-beta.5` 会报 "release not found"。
 #   2. 产物命名规格是「模组名-模组版本+mc版本-加载器」，
 #      按精确文件名下载，避免多版本线并存时误取。
 #
@@ -18,7 +18,7 @@
 set -e
 cd "$(dirname "$0")"
 
-CORE_VERSION="${1:-0.1.0-beta.1}"
+CORE_VERSION="${1:-0.1.0-beta.5}"
 LOADER="${2:-neoforge}"
 # 兼容三参写法：./fetch-core.sh <ver> <mc> <loader>
 if [ "$#" -ge 3 ]; then

@@ -45,7 +45,7 @@ class InspectorEvents(private val feature: InspectorFeature) {
     @SubscribeEvent
     fun onBlockPlace(e: BlockEvent.EntityPlaceEvent) {
         val level = e.level as? ServerLevel ?: return
-        feature.onBlockPlace(level, e.pos, e.placedBlock, e.entity)
+        feature.onBlockPlace(level, e.pos, e.placedBlock, e.blockSnapshot.state.isAir, e.entity)
     }
 
     @SubscribeEvent
@@ -110,8 +110,9 @@ class InspectorEvents(private val feature: InspectorFeature) {
      * 审计只需要「捡起时刻的快照」，所以两边都取 Pre / 单阶段那一版。
      */
     @SubscribeEvent
-    fun onPickup(e: ItemEntityPickupEvent.Pre) {
-        feature.onPickup(e.player, e.itemEntity)
+    fun onPickup(e: ItemEntityPickupEvent.Post) {
+        val amount = e.originalStack.count - e.currentStack.count
+        if (amount > 0) feature.onPickup(e.player,e.originalStack.copyWithCount(amount))
     }
 
     @SubscribeEvent
@@ -127,6 +128,13 @@ class InspectorEvents(private val feature: InspectorFeature) {
     }
 
     companion object {
+        /** 只认有明确世界归属的容器，不能从玩家朝向推测远程仓库的位置。 */
+        fun slotOwner(slot: net.minecraft.world.inventory.Slot): net.minecraft.world.level.block.entity.BlockEntity? {
+            val handler = (slot as? net.neoforged.neoforge.items.SlotItemHandler)?.itemHandler ?: return null
+            return ((handler as? net.neoforged.neoforge.items.wrapper.InvWrapper)?.inv ?: handler) as?
+                net.minecraft.world.level.block.entity.BlockEntity
+        }
+
         /** 幂等守卫：同一 JVM 只注册一次（构造器可能被重复触发）。 */
         @Volatile
         private var registered = false
