@@ -66,6 +66,7 @@ class InspectorFeature : Feature() {
     companion object {
         /** 查询类权限：模式开关 / here / lookup / page / chain / status —— 给版主。 */
         const val NODE_VIEW = "voidkit.inspector"
+        const val NODE_CONTENTS = "voidkit.inspector.contents"
 
         /** 回滚（preview / rollback）—— 会**改世界**，单独一个节点。 */
         const val NODE_ROLLBACK = "voidkit.inspector.rollback"
@@ -477,7 +478,13 @@ class InspectorFeature : Feature() {
             return Snapshot(Nbt.itemId(stack),stack.count,raw)
         }
         try {
-            for (slot in menu.slots) {
+            if (AuditStorage.matches(menu)) {
+                val storage = AuditStorage.fromMenu(menu) ?: return null
+                owner = storage.owner
+                if (owner.level !== player.level() || owner.isRemoved) return null
+                direct = false // 包装器只供审计，不产生自动补物依据。
+                for (index in 0 until storage.size) items[index] = freeze(storage.stack(index))
+            } else for (slot in menu.slots) {
                 val block = slot.container as? BlockEntity ?: org.voidkit.inspector.platform.forge.InspectorEvents.slotOwner(slot) ?: continue
                 if (owner != null && owner !== block) return null
                 if (block.level !== player.level() || block.isRemoved) return null
@@ -583,43 +590,112 @@ class InspectorFeature : Feature() {
      */
     fun onInspectClick(player: ServerPlayer, pos: BlockPos): Boolean {
         if (!enabled || player.uuid !in inspecting || !VoidkitServices.permission().has(player.createCommandSourceStack(), NODE_VIEW)) return false
+        // 一次点击可能同时触发两只手或多个破坏阶段。仍然拦截交互，只查询一次。
+        val last = lookups[player.uuid]
+        if (last?.clickTick == player.tickCount && last.spec.x == pos.x && last.spec.y == pos.y &&
+            last.spec.z == pos.z && last.spec.world == dim(player.level())) return true
         inspectBlock(player, pos)
         return true
     }
 
     private fun inspectBlock(player: ServerPlayer, pos: BlockPos) {
-        val spec = InspectorDb.QuerySpec(world = dim(player.level()), x = pos.x, y = pos.y, z = pos.z, limit = 10)
-        lookups[player.uuid] = LookupState(spec)
-        runLookup(player, spec, "方块历史 @ ${pos.x},${pos.y},${pos.z}", gui = true)
+        val spec = InspectorDb.QuerySpec(world = dim(player.level()), x = pos.x, y = pos.y, z = pos.z, limit = AuditMenu.PAGE_SIZE)
+        runLookup(player, LookupState(spec, clickTick = player.tickCount))
     }
 
-    // ---------- 查询执行（异步，不占主线程） ----------
+    private class LookupState(
+        val spec: InspectorDb.QuerySpec, val gui: Boolean = true, val clickTick: Int? = null,
+        val previous: List<Long?> = emptyList(), val stockPage: Int? = null,
+    ) {
+        var cursor: Long? = null
+    }
 
-    private class LookupState(val spec: InspectorDb.QuerySpec, var cursor: Long? = null, var gui: Boolean = true)
+    private fun allowed(player: ServerPlayer, st: LookupState): Boolean =
+        enabled && lookups[player.uuid] === st && !player.isRemoved &&
+            VoidkitServices.permission().has(player.createCommandSourceStack(), NODE_VIEW)
 
-    private fun runLookup(player: ServerPlayer, spec: InspectorDb.QuerySpec, label: String, gui: Boolean) {
-        val db = db ?: run { Msg.err(player, "数据库未就绪"); return }
-        Msg.info(player, "查询中…")
-        db.queryAsync(spec).whenComplete { res, err ->
-            VoidkitServer.get()?.execute {
+    private fun runLookup(player: ServerPlayer, st: LookupState) {
+        val store = db ?: run { Msg.err(player, "数据库未就绪"); return }
+        val server = VoidkitServer.get() ?: return
+        lookups[player.uuid] = st
+        if (!allowed(player, st)) return
+        if (st.stockPage != null) {
+            renderGui(player, st, InspectorDb.QueryResult(emptyList(), null))
+            return
+        }
+        val menu = player.containerMenu
+        store.queryAsync(st.spec).whenComplete { res, err ->
+            server.execute {
+                if (db !== store || !allowed(player, st)) return@execute
                 if (err != null) {
-                    Msg.err(player, "查询失败：${err.message}")
+                    Msg.err(player, "查询失败，请重试")
                     return@execute
                 }
-                lookups[player.uuid]?.cursor = res.nextCursor
-                if (gui) renderGui(player, res, label) else renderText(player, res, label)
+                st.cursor = res.nextCursor
+                if (!st.gui) renderText(player, res, "查询结果")
+                else if (player.containerMenu === menu) renderGui(player, st, res)
             }
         }
     }
 
-    /** GUI 模式：结果弹只读箱子界面。 */
-    private fun renderGui(player: ServerPlayer, res: InspectorDb.QueryResult, label: String) {
-        if (res.rows.isEmpty()) {
-            Msg.info(player, "$label：没有记录")
+    /** 只允许近距离单点查看。不会从历史数据反序列化物品，也不会触发未生成的战利品。 */
+    private fun stockAt(player: ServerPlayer, st: LookupState): List<StockItem>? {
+        val s = st.spec
+        val level = player.level()
+        if (st.clickTick == null || s.world != dim(level) || dimBlacklisted(level) ||
+            !VoidkitServices.permission().has(player.createCommandSourceStack(), NODE_CONTENTS)) return null
+        val pos = BlockPos(s.x ?: return null, s.y ?: return null, s.z ?: return null)
+        if (!level.hasChunkAt(pos) || !player.blockPosition().closerThan(pos, 22.0)) return null
+        val block = level.getBlockEntity(pos) ?: return null
+        if (block.isRemoved || Nbt.blockId(block.blockState) in InspectorStore.blockBlacklist) return null
+        return try {
+            val view = AuditStorage.current(block) ?: return null
+            (0 until view.size).mapNotNull { i ->
+                val stack = view.stack(i)
+                if (stack.isEmpty) return@mapNotNull null
+                val id = Nbt.itemId(stack)
+                if (id in InspectorStore.itemBlacklist) null else StockItem(i, id, stack.count)
+            }
+        } catch (ex: RuntimeException) {
+            VoidkitCore.LOG.warn("无法读取容器库存：{}", ex.javaClass.simpleName)
+            null
+        }
+    }
+
+    private fun renderGui(player: ServerPlayer, st: LookupState, res: InspectorDb.QueryResult) {
+        val s = st.spec
+        val stock = stockAt(player, st)
+        val tab = if (st.stockPage != null) AuditTab.STOCK else
+            AuditTab.entries.firstOrNull { it.action == s.action } ?: AuditTab.ALL
+        if (tab == AuditTab.STOCK && stock == null) {
+            Msg.err(player, "无法查看库存，请靠近容器后重新检查")
             return
         }
-        AuditMenu.open(player, res.rows, res.nextCursor != null) { pageNext(player) }
+        val title = if (tab == AuditTab.ALL && s.action != null) Actions.NAMES[s.action] ?: tab.title else tab.title
+        val page = if (st.stockPage == null) st.previous.size else
+            st.stockPage.coerceAtMost((stock.orEmpty().size - 1).coerceAtLeast(0) / AuditMenu.PAGE_SIZE)
+        val location = "${s.x}, ${s.y}, ${s.z}" + (s.radius?.let { " · 半径 $it 格" } ?: "")
+        val hasNext = if (st.stockPage == null) res.nextCursor != null else
+            stock.orEmpty().size > (page + 1) * AuditMenu.PAGE_SIZE
+        AuditMenu.open(player, AuditPage(tab, title, location, page + 1, res.rows, stock, hasNext,
+            select = { target ->
+                if (allowed(player, st)) {
+                    val spec = target?.filter(s) ?: s.copy(beforeId = null)
+                    runLookup(player, LookupState(spec, clickTick = st.clickTick,
+                        stockPage = if (target == AuditTab.STOCK || (target == null && st.stockPage != null)) 0 else null))
+                }
+            },
+            turn = { direction ->
+                if (allowed(player, st)) {
+                    if (st.stockPage != null) runLookup(player, LookupState(s, clickTick = st.clickTick, stockPage = page + direction))
+                    else if (direction > 0) pageNext(player)
+                    else if (st.previous.isNotEmpty()) runLookup(player, LookupState(
+                        s.copy(beforeId = st.previous.last()), clickTick = st.clickTick, previous = st.previous.dropLast(1)))
+                }
+            }
+        ))
     }
+
 
     /** 文字模式：结果按行发到聊天（`--text` 时退回这里）。 */
     private fun renderText(player: ServerPlayer, res: InspectorDb.QueryResult, label: String) {
@@ -715,7 +791,7 @@ class InspectorFeature : Feature() {
             Msg.ok(player, "检查模式已关闭")
         } else {
             inspecting.add(player.uuid)
-            Msg.ok(player, "检查模式已开启 —— 左键/右键点击方块查看历史，再输一次关闭")
+            Msg.ok(player, "检查模式已开启，点击方块查历史。用 /coi off 恢复开箱，关箱后对准容器输入 /coi here 查存取。")
         }
         return 1
     }
@@ -724,7 +800,7 @@ class InspectorFeature : Feature() {
         val player = source.player ?: run { Msg.err(source, "仅玩家可用"); return 0 }
         if (on) {
             inspecting.add(player.uuid)
-            Msg.ok(player, "检查模式已开启")
+            Msg.ok(player, "检查模式已开启，点击方块查历史。用 /coi off 恢复开箱，关箱后对准容器输入 /coi here 查存取。")
         } else {
             inspecting.remove(player.uuid)
             Msg.ok(player, "检查模式已关闭")
@@ -737,7 +813,7 @@ class InspectorFeature : Feature() {
         // 原来直接 `return 0` 静默失败，玩家在命令方块里用会以为命令坏了。
         val player = source.player ?: run { Msg.err(source, "仅玩家可用"); return 0 }
         val hit = player.pick(20.0, 0f, false)
-        if (hit is BlockHitResult) {
+        if (hit is BlockHitResult && hit.type == net.minecraft.world.phys.HitResult.Type.BLOCK) {
             inspectBlock(player, hit.blockPos)
             return 1
         }
@@ -760,8 +836,8 @@ class InspectorFeature : Feature() {
         }
         val spec = parsed.spec
         if (player != null) {
-            lookups[player.uuid] = LookupState(spec, gui = !parsed.text)
-            runLookup(player, spec, "查询结果", !parsed.text)
+            val query = if (parsed.text) spec else spec.copy(limit = minOf(spec.limit, AuditMenu.PAGE_SIZE))
+            runLookup(player, LookupState(query, gui = !parsed.text))
             return 1
         }
         val store = db ?: run { Msg.err(source, "数据库未就绪"); return 0 }
@@ -774,7 +850,7 @@ class InspectorFeature : Feature() {
                     return@execute
                 }
                 Msg.info(source, "查询结果 ${spec.world} 共 ${result.rows.size} 条")
-                for (row in result.rows) source.sendSuccess({ AuditMenu.formatRow(row) }, false)
+                for (row in result.rows) source.sendSuccess({ AuditMenu.formatRow(row, console = true) }, false)
                 if (result.nextCursor != null) Msg.info(source, "仍有更多记录，请缩小范围或增加 p:条数（最多 100）")
             }
         }
@@ -791,14 +867,9 @@ class InspectorFeature : Feature() {
     private fun pageNext(player: ServerPlayer): Boolean {
         val st = lookups[player.uuid] ?: run { Msg.err(player, "先执行一次 /inspect lookup 或 /inspect here"); return false }
         val cursor = st.cursor ?: run { Msg.info(player, "没有下一页了"); return false }
-        val s = st.spec
-        val next = InspectorDb.QuerySpec(
-            world = s.world, x = s.x, y = s.y, z = s.z, radius = s.radius,
-            actor = s.actor, action = s.action, material = s.material,
-            sourceKinds = s.sourceKinds, since = s.since, until = s.until,
-            limit = s.limit, beforeId = cursor,
-        )
-        runLookup(player, next, "查询结果", st.gui)
+        if (!allowed(player, st)) return false
+        val next = st.spec.copy(beforeId = cursor)
+        runLookup(player, LookupState(next, st.gui, st.clickTick, st.previous + st.spec.beforeId))
         return true
     }
 

@@ -11,6 +11,15 @@ class InspectorQueryParserTest {
     private val parser = InspectorQueryParser
     private val here = InspectorQueryParser.Center("minecraft:overworld", 1, 64, -2)
 
+    @Test fun menuFiltersKeepLocationAndClearCursor() {
+        val original = parser.command("u:Alex r:8 t:1h a:take", here).spec.copy(beforeId = 45L)
+        assertEquals(9, AuditTab.entries.size)
+        assertEquals(AuditTab.STOCK, AuditTab.entries[1])
+        assertEquals(original.copy(action = Actions.CONTAINER_PUT, beforeId = null), AuditTab.entries[3].filter(original))
+        assertEquals(original.copy(action = null, beforeId = null), AuditTab.ALL.filter(original))
+        assertEquals(Actions.CONTAINER_TAKE, AuditTab.entries[2].action)
+    }
+
     @Test fun openIsDistinctFromMovingItems() {
         assertEquals(Actions.OPEN, parser.command("a:open", here).spec.action)
         assertEquals(Actions.OPEN, parser.web(mapOf("action" to "open")).action)

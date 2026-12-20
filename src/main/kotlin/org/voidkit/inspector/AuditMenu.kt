@@ -1,6 +1,12 @@
 package org.voidkit.inspector
 
+import net.minecraft.ChatFormatting
+import net.minecraft.core.registries.BuiltInRegistries
+import net.minecraft.network.chat.ClickEvent
 import net.minecraft.network.chat.Component
+import net.minecraft.network.chat.HoverEvent
+import net.minecraft.network.chat.MutableComponent
+import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.world.Container
 import net.minecraft.world.SimpleMenuProvider
@@ -51,154 +57,205 @@ private fun ItemStack.setDisplay(name: Component?, lore: List<Component>?) {
 private val TIME_FORMAT = SimpleDateFormat("MM-dd HH:mm:ss")
 
 /**
- * 审计结果的只读容器视图。
- *
- * 在打开时把「槽位 → 记录」一次性拍平到 [displays]，之后菜单不再访问 [InspectorDb]，
- * 也不用关心分页 —— 下一页的重新查询交给菜单层的 [AuditMenu.onNext] 回调。
+ * 按事件类型查注册表，将翻译留给查看者的客户端。查询旧库时无需重建物品或读取其 NBT。
+ * 部分存储模组的名称带有材质占位符，记录中没有该参数时留空。
  */
-private class AuditContainer(rows: List<InspectorDb.QueryRow>, hasNext: Boolean) : Container {
-
-    private val displays: Array<ItemStack?> = arrayOfNulls(AuditMenu.TOTAL_SLOTS)
-
-    init {
-        rows.take(AuditMenu.ITEM_SLOTS).forEachIndexed { index, row ->
-            displays[index] = render(row)
+internal fun materialName(action: Int, material: String): MutableComponent {
+    val id = ResourceLocation.tryParse(material) ?: return Component.literal(material)
+    val key = try {
+        when (action) {
+            Actions.PLACE, Actions.BREAK, Actions.PLACE_FIRE, Actions.OPEN ->
+                BuiltInRegistries.BLOCK.getOptional(id).orElse(null)?.descriptionId
+            Actions.CONTAINER_PUT, Actions.CONTAINER_TAKE, Actions.DROP, Actions.PICKUP,
+            Actions.STATE_BEFORE, Actions.STATE_AFTER ->
+                BuiltInRegistries.ITEM.getOptional(id).orElse(null)?.descriptionId
+            Actions.KILL -> BuiltInRegistries.ENTITY_TYPE.getOptional(id).orElse(null)?.descriptionId
+            else -> null // 整链回滚与撤销存放的是操作标记。
         }
-        displays[AuditMenu.SLOT_NEXT] = if (hasNext) {
-            button("minecraft:arrow", "&a&l下一页", listOf("&7点击加载下一页记录"))
-        } else {
-            button("minecraft:barrier", "&8没有下一页了", emptyList())
-        }
-        displays[AuditMenu.SLOT_CLOSE] = button("minecraft:barrier", "&c&l关闭", emptyList())
+    } catch (_: RuntimeException) {
+        null // 模组没有提供可用的通用名称。
     }
+    if (key.isNullOrBlank()) return Component.literal(material)
+    return Component.translatableWithFallback(key, material, "")
+}
 
-    // ---------- Container ----------
-
-    override fun getContainerSize(): Int = AuditMenu.TOTAL_SLOTS
-
-    override fun isEmpty(): Boolean = displays.all { it == null || it.isEmpty }
-
-    override fun getItem(slot: Int): ItemStack = displays.getOrNull(slot) ?: ItemStack.EMPTY
-
-    /** 写入路径全部禁用 —— 审计结果是只读的。 */
-    override fun removeItem(slot: Int, amount: Int): ItemStack = ItemStack.EMPTY
-
-    override fun removeItemNoUpdate(slot: Int): ItemStack = ItemStack.EMPTY
-
-    override fun setItem(slot: Int, stack: ItemStack) = Unit
-
-    override fun setChanged() = Unit
-
-    override fun clearContent() = Unit
-
-    override fun stillValid(player: Player): Boolean = true
-
-    override fun canPlaceItem(slot: Int, stack: ItemStack): Boolean = false
-
-    // ---------- 渲染 ----------
-
-    /**
-     * 把一条记录渲染成图标：名称显示「动作 + 物品」，lore 展开详情。
-     *
-     * 数量超过 64 时图标右上角只能显示 64（原版上限），所以**真实数量写在 lore 里**。
-     */
-    private fun render(row: InspectorDb.QueryRow): ItemStack {
-        val stack = Icons.of(row.material)
-        stack.setCount(row.amount.coerceIn(1, 64))
-        val action = Actions.NAMES[row.action] ?: "?"
-        stack.setDisplay(Text.legacy("&e$action &f${row.material}"), null)
-
-        val time = TIME_FORMAT.format(Date(row.time))
-        val isPlayer = row.source == SourceKind.PLAYER.id
-        val actorColor = if (isPlayer) "&a" else "&7"
-        val lore = mutableListOf<Component>()
-        lore += Text.legacy("&7操作者：$actorColor${row.actor}")
-        lore += Text.legacy("&7时间：&f$time")
-        lore += Text.legacy("&7动作：&e$action")
-        lore += Text.legacy("&7坐标：&f${row.x}, ${row.y}, ${row.z}")
-        lore += Text.legacy("&7数量：&f${row.amount}")
-        lore += if (row.nbt != null) Text.legacy("&6◆ 含 NBT 数据") else Text.legacy("&8无 NBT")
-        lore += Text.legacy("&7点击在聊天中查看完整信息")
-        stack.setDisplay(null, lore)
-        return stack
-    }
-
-    private fun button(icon: String, name: String, lore: List<String>): ItemStack {
-        val stack = Icons.of(icon)
-        stack.setDisplay(Text.legacy(name), lore.map { Text.legacy(it) }.takeIf { it.isNotEmpty() })
-        return stack
+private fun InspectorDb.QueryRow.displayMaterial(chat: Boolean): MutableComponent {
+    val name = materialName(action, material).withStyle(ChatFormatting.WHITE)
+    if (!chat) return name
+    return name.withStyle { style ->
+        style.withClickEvent(ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD, material))
     }
 }
 
-/**
- * 审计结果界面：6 行箱子，前 45 格是记录，底部一行是「下一页 / 关闭」按钮。
- *
- * 继承 [ChestMenu] 并**完全接管** [clicked]（刻意不调用 super）——
- * 这样物品既不能被拖出去、也不能被放进来；点记录格只在聊天里回显完整信息，
- * 点「下一页」交给 [onNext] 重新查询并重开界面。
- */
-class AuditMenu(
-    containerId: Int,
-    inventory: Inventory,
-    private val owner: ServerPlayer,
-    private val rows: List<InspectorDb.QueryRow>,
-    private val hasNext: Boolean,
-    private val onNext: () -> Unit,
-) : ChestMenu(MenuType.GENERIC_9x6, containerId, inventory, AuditContainer(rows, hasNext), 6) {
+internal enum class AuditTab(val title: String, val icon: String, val action: Int? = null) {
+    ALL("全部记录", "book"),
+    STOCK("当前库存", "chest"),
+    TAKE("取出", "hopper", Actions.CONTAINER_TAKE),
+    PUT("放入", "dropper", Actions.CONTAINER_PUT),
+    OPEN("开箱", "tripwire_hook", Actions.OPEN),
+    BREAK("破坏", "iron_pickaxe", Actions.BREAK),
+    PLACE("放置", "bricks", Actions.PLACE),
+    BEFORE("变化前", "red_dye", Actions.STATE_BEFORE),
+    AFTER("变化后", "lime_dye", Actions.STATE_AFTER);
 
+    fun filter(spec: InspectorDb.QuerySpec) = spec.copy(action = action, beforeId = null)
+}
+
+internal data class StockItem(val slot: Int, val id: String, val count: Int)
+internal data class AuditPage(
+    val tab: AuditTab, val title: String, val location: String, val number: Int,
+    val rows: List<InspectorDb.QueryRow>, val stock: List<StockItem>?,
+    val hasNext: Boolean,
+    val select: (AuditTab?) -> Unit, val turn: (Int) -> Unit,
+)
+
+private fun actionLabel(action: Int): String = when (action) {
+    Actions.CONTAINER_TAKE -> "&c取出"
+    Actions.CONTAINER_PUT -> "&a放入"
+    Actions.BREAK -> "&c破坏"
+    Actions.PLACE -> "&a放置"
+    Actions.OPEN -> "&b打开"
+    else -> "&e" + (Actions.NAMES[action] ?: "未知操作")
+}
+
+private fun icon(id: String, name: Component, lore: List<Component>, amount: Int = 1): ItemStack {
+    val stack = Icons.of(id).takeUnless { it.isEmpty } ?: Icons.of("minecraft:barrier")
+    stack.setCount(amount.coerceIn(1, minOf(64, stack.maxStackSize.coerceAtLeast(1))))
+    stack.setDisplay(name, lore)
+    return stack
+}
+
+private fun button(id: String, title: String, vararg lines: String) =
+    icon("minecraft:$id", Text.legacy(title), lines.map(Text::legacy))
+
+private fun recordIcon(row: InspectorDb.QueryRow): ItemStack {
+    val id = when (row.action) {
+        Actions.KILL -> "minecraft:iron_sword"
+        Actions.ROLLBACK -> "minecraft:clock"
+        else -> row.material
+    }
+    val title = Text.legacy("${actionLabel(row.action)} ").append(row.displayMaterial(false))
+    if (row.amount > 1 || row.slot >= 0) title.append(Text.legacy(" &e×${row.amount}"))
+    val lore = mutableListOf<Component>()
+    lore += Text.legacy("&a${row.actor}  &7${TIME_FORMAT.format(Date(row.time))}")
+    if (row.slot >= 0) lore += Text.legacy("&7容器第 &f${row.slot + 1} &7格")
+    lore += Text.legacy("&7位置  &f${row.x}, ${row.y}, ${row.z}")
+    if (row.nbt != null) lore += Text.legacy("&6已记录附加数据")
+    lore += Component.literal(row.material).withStyle(ChatFormatting.DARK_GRAY)
+    lore += Text.legacy("&b点击发送到聊天栏")
+    return icon(id, title, lore, row.amount)
+}
+
+private fun stockTitle(entry: StockItem) = Text.legacy("&b第 ${entry.slot + 1} 格  ")
+    .append(materialName(Actions.CONTAINER_PUT, entry.id).withStyle(ChatFormatting.WHITE))
+    .append(Text.legacy(" &e×${entry.count}"))
+
+/** 所有图标均为展示用的全新物品，不引用容器、背包或历史物品数据。 */
+private class AuditContainer(page: AuditPage) : Container {
+    private val icons = Array(54) { ItemStack.EMPTY }
+
+    init {
+        for (tab in AuditTab.entries) {
+            if (tab == AuditTab.STOCK && page.stock == null) continue
+            val selected = page.tab == tab && page.title == tab.title
+            val info = when (tab) {
+                AuditTab.STOCK -> "&7可见物品占 ${page.stock?.size} 格，仅供查看"
+                AuditTab.ALL -> "&7按时间倒序查看所有动作"
+                AuditTab.TAKE, AuditTab.PUT -> "&7开箱到关箱的物品净变化"
+                else -> "&7只看${tab.title}记录"
+            }
+            icons[tab.ordinal] = button(tab.icon, (if (selected) "&a✓ " else "&f") + tab.title,
+                info, "&8${page.location}")
+        }
+        if (page.tab == AuditTab.STOCK) {
+            val entries = page.stock.orEmpty().drop((page.number - 1) * AuditMenu.PAGE_SIZE).take(AuditMenu.PAGE_SIZE)
+            entries.forEachIndexed { i, item ->
+                icons[i + 9] = icon(item.id, stockTitle(item), listOf(Text.legacy("&7当前库存 · 只读"),
+                    Component.literal(item.id).withStyle(ChatFormatting.DARK_GRAY)), item.count)
+            }
+            if (entries.isEmpty()) icons[22] = button("glass_bottle", "&7没有可见物品", "&7点击下方时钟刷新")
+        } else {
+            page.rows.forEachIndexed { index, row -> icons[9 + index] = recordIcon(row) }
+            if (page.rows.isEmpty()) icons[22] = button("paper", "&7没有匹配记录",
+                "&7点击上方图标切换查询类别", "&7取放记录在关箱后生成")
+        }
+        if (page.number > 1) icons[45] = button("arrow", "&a上一页")
+        icons[47] = button("writable_book", "&b在聊天栏逐行查看", "&7显示本页，悬停物品名查看详情")
+        icons[49] = button("clock", "&e刷新 · 返回第一页", "&f${page.location}", "&7上排切换分类，中间查看明细")
+        if (page.hasNext) icons[51] = button("arrow", "&a下一页")
+        icons[53] = button("barrier", "&c关闭")
+    }
+
+    override fun getContainerSize() = icons.size
+    override fun isEmpty() = false
+    override fun getItem(slot: Int) = icons.getOrNull(slot) ?: ItemStack.EMPTY
+    override fun removeItem(slot: Int, amount: Int) = ItemStack.EMPTY
+    override fun removeItemNoUpdate(slot: Int) = ItemStack.EMPTY
+    override fun setItem(slot: Int, stack: ItemStack) = Unit
+    override fun setChanged() = Unit
+    override fun clearContent() = Unit
+    override fun stillValid(player: Player) = true
+    override fun canPlaceItem(slot: Int, stack: ItemStack) = false
+}
+
+/** 只读查询窗口。只接受普通点击，不执行原版容器的拿取、拖动或交换。 */
+internal class AuditMenu(
+    containerId: Int, inventory: Inventory, private val owner: ServerPlayer,
+    private val page: AuditPage,
+) : ChestMenu(MenuType.GENERIC_9x6, containerId, inventory, AuditContainer(page), 6) {
     override fun clicked(slotId: Int, button: Int, clickType: ClickType, player: Player) {
-        // ⚠️ 不调用 super —— 一旦调用，原版就会按 PICKUP/QUICK_MOVE 处理这个槽位，
-        //    玩家可以把记录图标拖到光标上带走，破坏只读语义。
-        if (player !is ServerPlayer) return
-        if (slotId < 0) return
-
+        if (player !== owner || clickType != ClickType.PICKUP || player.containerMenu !== this) return
         when (slotId) {
-            in 0 until ITEM_SLOTS -> rows.getOrNull(slotId)?.let { showDetail(it) }
-            SLOT_NEXT -> if (hasNext) { onNext(); owner.closeContainer() }
-            SLOT_CLOSE -> owner.closeContainer()
-            // 玩家背包区（54~89）：什么都不做，防止往里塞东西
-            else -> Unit
+            in 0..8 -> {
+                val target = AuditTab.entries[slotId]
+                if (target != AuditTab.STOCK || page.stock != null) page.select(target)
+            }
+            in 9..44 -> line(slotId - 9)?.let { owner.sendSystemMessage(it) }
+            45 -> if (page.number > 1) page.turn(-1)
+            47 -> {
+                owner.closeContainer()
+                owner.sendSystemMessage(Text.legacy("&b${page.title} &7· ${page.location} · 第 ${page.number} 页"))
+                val lines = (0 until PAGE_SIZE).mapNotNull(::line)
+                if (lines.isEmpty()) owner.sendSystemMessage(Text.legacy("&7暂无内容"))
+                lines.forEach { owner.sendSystemMessage(it) }
+            }
+            49 -> page.select(null) // 保留击杀、掉落等没有独立页签的过滤条件。
+            51 -> if (page.hasNext) page.turn(1)
+            53 -> owner.closeContainer()
         }
     }
 
-    /** 屏蔽 Shift 点击 —— 否则它会试图把容器内容「快速移动」进玩家背包。 */
-    override fun quickMoveStack(player: Player, index: Int): ItemStack = ItemStack.EMPTY
+    private fun line(index: Int): Component? = if (page.tab == AuditTab.STOCK) {
+        page.stock?.getOrNull((page.number - 1) * PAGE_SIZE + index)?.let(::stockTitle)
+    } else page.rows.getOrNull(index)?.let { formatRow(it) }
 
-    private fun showDetail(row: InspectorDb.QueryRow) {
-        owner.sendSystemMessage(formatRow(row))
-    }
+    override fun quickMoveStack(player: Player, index: Int) = ItemStack.EMPTY
 
     companion object {
-        /** 物品区槽位数（前 45 格放记录）。 */
-        const val ITEM_SLOTS = 45
+        const val PAGE_SIZE = 36
 
-        /** 总槽位（6 行 × 9 列）。 */
-        const val TOTAL_SLOTS = 54
-
-        const val SLOT_NEXT = 49
-        const val SLOT_CLOSE = 53
-
-        /** 打开审计结果界面。 */
-        fun open(player: ServerPlayer, rows: List<InspectorDb.QueryRow>, hasNext: Boolean, onNext: () -> Unit) {
-            player.openMenu(
-                SimpleMenuProvider(
-                    { id, inventory, _ -> AuditMenu(id, inventory, player, rows, hasNext, onNext) },
-                    Text.legacy("&8审计查询结果")
-                )
-            )
+        fun open(player: ServerPlayer, page: AuditPage) {
+            player.openMenu(SimpleMenuProvider(
+                { id, inventory, _ -> AuditMenu(id, inventory, player, page) },
+                Text.legacy("&8${page.title}  ·  第 ${page.number} 页")
+            ))
         }
 
-        /** 把一条记录拼成聊天里的一行完整信息（文字模式与「点击回显」共用）。 */
-        fun formatRow(row: InspectorDb.QueryRow): Component {
+        fun formatRow(row: InspectorDb.QueryRow, console: Boolean = false): Component {
             val time = TIME_FORMAT.format(Date(row.time))
-            val action = Actions.NAMES[row.action] ?: "?"
-            val isPlayer = row.source == SourceKind.PLAYER.id
-            val actorColor = if (isPlayer) "&a" else "&7"
-            val count = if (row.amount > 1) " ×${row.amount}" else ""
-            val nbt = if (row.nbt != null) " &6[NBT]" else ""
-            return Text.legacy(
-                "&7$time $actorColor${row.actor} &e$action &f${row.material}$count&7 @ ${row.x},${row.y},${row.z}$nbt"
-            )
+            val slot = if (row.slot >= 0) "  ·  第 ${row.slot + 1} 格" else ""
+            if (console) {
+                val action = Actions.NAMES[row.action] ?: "未知操作"
+                return Component.literal("$time  ${row.actor} $action ${row.material} ×${row.amount}  ${row.world} ${row.x}, ${row.y}, ${row.z}$slot")
+            }
+            val details = Component.literal("$time\n${row.x}, ${row.y}, ${row.z}$slot\n${row.material}\n点击复制 ID")
+            val name = row.displayMaterial(true).withStyle { style ->
+                style.withHoverEvent(HoverEvent(HoverEvent.Action.SHOW_TEXT, details))
+            }
+            val actorColor = if (row.source == SourceKind.PLAYER.id) "&a" else "&7"
+            val count = if (row.amount > 1 || row.slot >= 0) " &e×${row.amount}" else ""
+            return Text.legacy("&7$time  $actorColor${row.actor} ${actionLabel(row.action)} ")
+                .append(name).append(Text.legacy(count))
         }
     }
 }
