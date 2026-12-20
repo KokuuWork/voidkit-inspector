@@ -1,467 +1,163 @@
 package org.voidkit.inspector
 
 import net.minecraft.core.BlockPos
+import net.minecraft.core.Direction
 import net.minecraft.core.registries.BuiltInRegistries
-import net.minecraft.nbt.CompoundTag
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.Container
 import net.minecraft.world.item.ItemStack
+import net.minecraft.world.level.block.Block
 import net.minecraft.world.level.block.Blocks
-import net.minecraft.world.level.block.entity.BlockEntity
+import net.minecraft.world.level.block.RotatedPillarBlock
 import net.minecraft.world.level.block.state.BlockState
-import net.minecraft.world.level.block.state.properties.BlockStateProperties
+import net.minecraft.world.phys.AABB
+import java.util.concurrent.CompletableFuture
 
-/**
- * 分帧执行的世界改动任务的公共接口：回滚与它的撤销（undo）都按「每秒一批」推进，
- * InspectorFeature 的 tickRollback 只认这个接口，不关心具体是回滚还是撤销。
- */
-interface SteppedJob {
-    val isDone: Boolean
-    fun tick(server: MinecraftServer)
-
-    /** 取走完成报告（取一次就没了）。null = 还没跑完。 */
-    fun pollReport(): List<String>?
-}
-
-/**
- * 智能回滚执行器 —— issue #8 五层设计中的第 1 层（分类感知）v1 落地。
- *
- * ## 设计要点
- *
- * - **先分类，再动手**：所有任务在构造时（查询线程）就按 [RollbackPolicy] 分类完毕，
- *   机器 / 结构零件默认跳过，服主可用 `--include-machines` 显式覆盖。
- * - **结构感知（第 2 层）**：双格方块（门 / 床）两半的记录都在同一批里才回滚，
- *   缺一半保守跳过；被跳过的机器按 6 向邻接聚成连通体，报告按连通体聚合输出，
- *   `--include-machines` 时整连通体一起回滚 —— 绝不回滚一半。见 [StructureSense]。
- * - **分帧执行（防雪崩）**：回滚按每秒 [blocksPerSecond] 个操作分批落到主线程，
- *   大范围回滚不会一 tick 烧掉 TPS。
- * - **倒序撤销**：任务按审计 id 从新到旧排列，后发生的变化先被撤销，
- *   「放机器 → 拆机器」这类闭环操作能自然抵消，不会留下幽灵方块。
- * - **保守优先（不出问题）**：容器物品恢复只做「把拿走的塞回去」，塞不下的如实报告，
- *   绝不丢到地上（防复制 / 防卡实体）；机器一律先跳过；绝不自动封禁、绝不删除任何东西。
- *
- * v1 范围（Part of #8）：方块破坏 / 放置还原、原版容器 NBT 恢复、被拿取物品塞回。
- * 因果链聚类、整结构回滚留作后续部分；回滚执行时逐 target 拍「回滚前快照」，
- * 交给 [UndoJournal] 落库 —— 回滚的撤销（undo）见 [UndoJob]。
- */
+/** Forward and inverse operations share the same conditional write path. */
 class RollbackJob private constructor(
-    private val dim: String,
-    private val includeMachines: Boolean,
-    private val blocksPerSecond: Int,
-    private val tasks: List<Task>,
-    /** 构造期（结构感知阶段）聚出的机器 / 线缆连通体（预览与报告用，线程安全只读）。 */
-    private val machineComponents: List<StructureSense.MachineComponent>,
-    /** 构造期因缺另一半被保守跳过的双格方块：material -> 次数。 */
-    private val doubleBlockSkips: Map<String, Int>,
-) : SteppedJob {
+    val rows: List<InspectorDb.QueryRow>, private val dim: String,
+    private val rate: Int, private val total: Int, val undoId: Long? = null
+) {
+    val previewNormal = rows.count { it.action == Actions.BREAK }
+    val previewRemove = rows.count { it.action == Actions.PLACE }
+    val previewItems = rows.count { it.action == Actions.CONTAINER_TAKE }
+    val previewSkipped = total - rows.size
+    private val invalid = HashSet<BlockPos>()
+    private var prepare: CompletableFuture<Pair<Long,List<InspectorDb.QueryRow>>>? = null
+    private var commit: CompletableFuture<Void>? = null
+    private var cursor = 0
+    var changed = 0
+        private set
 
-    /** 单个回滚动作。构造期生成，主线程消费。 */
-    private sealed interface Task
-
-    /** 还原被破坏的方块（可带方块实体 NBT）。 */
-    private class RestoreBlock(val pos: BlockPos, val material: String, val nbt: CompoundTag?, val category: RollbackCategory) : Task
-
-    /** 清除被放置的方块。 */
-    private class RemoveBlock(val pos: BlockPos) : Task
-
-    /** 把被拿走的物品塞回容器（NBT 在应用期才解析，构造期没有 registryAccess）。 */
-    private class RestoreItems(val pos: BlockPos, val material: String, val amount: Int, val itemTag: CompoundTag?) : Task
-
-    // ---------------- 统计（主线程写） ----------------
-
-    private var restoredBlocks = 0
-    private var restoredContainers = 0
-    private var removedBlocks = 0
-    private var itemsRestored = 0
-
-    /** 塞不回去的物品：material -> 数量（容器满了 / 容器不在了）。 */
-    private val unrestoredItems = LinkedHashMap<String, Int>()
-
-    /** 运行期跳过的机器（容器位置现在是模组机器方块实体）：BE id -> 次数。 */
-    private val runtimeMachineSkips = LinkedHashMap<String, Int>()
-
-    private var containerMissing = 0
-    private var errors = 0
-
-    private var idx = 0
-    private var finished = false
-    private var report: List<String>? = null
-
-    /** 回滚前快照（undo journal 的原料）：主线程应用任务时逐个记录。 */
-    private val undoActions = ArrayList<UndoAction>()
-
-    // ---------------- 预览统计（构造期算好，线程安全只读） ----------------
-
-    /** 分类计数，供 preview 命令展示。 */
-    val previewNormal: Int
-    val previewNbt: Int
-    val previewRemove: Int
-    val previewItems: Int
-
-    /** 构造期聚出的机器 / 线缆连通体（只读快照，线程安全）：默认跳过场景按连通体聚合展示。 */
-    val previewMachineComponents: List<StructureSense.MachineComponent> = machineComponents
-
-    /** 构造期因缺另一半被保守跳过的双格方块：material -> 次数（只读快照，线程安全）。 */
-    val previewDoubleBlockSkips: Map<String, Int> = doubleBlockSkips
-
-    init {
-        var normal = 0
-        var nbtBlocks = 0
-        var remove = 0
-        var items = 0
-        for (t in tasks) {
-            when (t) {
-                is RestoreBlock -> if (t.category == RollbackCategory.RESTORE_NBT) nbtBlocks++ else normal++
-                is RemoveBlock -> remove++
-                is RestoreItems -> items++
-            }
-        }
-        previewNormal = normal
-        previewNbt = nbtBlocks
-        previewRemove = remove
-        previewItems = items
+    fun invalidate(world: String, pos: BlockPos) {
+        if (world == dim) invalid.add(pos.immutable())
     }
 
-    // ---------------- 执行 ----------------
-
-    /** 还有没有活可干。 */
-    override val isDone: Boolean get() = finished
-
-    /**
-     * 每秒由 [InspectorFeature.onSecond] 调一次，在主线程上分批应用任务。
-     */
-    override fun tick(server: MinecraftServer) {
-        if (finished) return
-        val level = levelOf(server)
-        if (level == null) {
-            finish(listOf("回滚中止：维度 $dim 当前不可用"))
-            return
+    fun step(server: MinecraftServer, db: InspectorDb, journal: RollbackJournal, actor: String, label: String): String? {
+        val undo = undoId != null
+        val verb = if (undo) "撤销" else "回滚"
+        if (rows.isEmpty()) return "$verb 完成，安全跳过 $total 条，未修改世界"
+        val level = server.allLevels.firstOrNull { it.dimension().location().toString() == dim }
+            ?: return "$verb 中止，维度 $dim 不可用"
+        if (prepare == null) {
+            if (db.stats()["pending"] != 0L) return "审计队列正在写入，请稍后重新预览"
+            prepare = journal.reserve(db,rows,actor,dim,label,undoId)
+            return null
         }
-        var budget = blocksPerSecond
-        while (budget > 0 && idx < tasks.size) {
-            apply(level, tasks[idx++])
-            budget--
+        if (!prepare!!.isDone || commit?.isDone == false) return null
+        commit?.join()
+        val (id, accepted) = prepare!!.join()
+        if (cursor >= accepted.size) return "$verb #$id 完成，实际修改 $changed 处，保护或冲突跳过 ${total-changed} 条"
+        val result = linkedMapOf<Long,Boolean>()
+        repeat(minOf(rate,accepted.size-cursor)) {
+            val row = accepted[cursor++]
+            val pos = BlockPos(row.x,row.y,row.z)
+            val ok = pos !in invalid && level.hasChunkAt(pos) && !level.isOutsideBuildHeight(pos) &&
+                level.worldBorder.isWithinBounds(pos) && change(level,pos,row,undo)
+            result[row.id] = ok
+            if (ok) changed++
         }
-        if (idx >= tasks.size) finishReport()
-    }
-
-    /** 取走完成报告（取一次就没了）。null = 还没跑完。 */
-    override fun pollReport(): List<String>? {
-        val r = report
-        report = null
-        return r
-    }
-
-    /**
-     * 取走本次回滚记录的「回滚前快照」（undo journal 的原料）。
-     * job 跑完（isDone）后由 InspectorFeature 调用一次，取走即清空。
-     */
-    fun drainUndoActions(): List<UndoAction> {
-        val list = ArrayList(undoActions)
-        undoActions.clear()
-        return list
-    }
-
-    // ---------------- 任务应用（主线程） ----------------
-
-    private fun apply(level: ServerLevel, task: Task) {
-        when (task) {
-            is RestoreBlock -> {
-                val state = blockStateOf(task.material)
-                if (state == null) {
-                    // 方块已不在注册表（整合包换过版本）：跳过并计数，绝不硬塞
-                    errors++
-                    return
-                }
-                // 动手前先拍快照：undo 要恢复到「回滚前」的样子（含空气）
-                undoActions.add(snapshotBlock(level, task.pos))
-                level.setBlock(task.pos, state, 3)
-                restoredBlocks++
-                val nbt = task.nbt
-                if (nbt != null && state.hasBlockEntity()) {
-                    // ⚠️ 1.20.1 的 loadStatic **只收三个参数**（没有 HolderLookup.Provider），
-                    //    1.21.x 才需要传注册表（component 解析要用）。
-                    val be = BlockEntity.loadStatic(task.pos, state, nbt)
-                    if (be != null) {
-                        level.setBlockEntity(be)
-                        restoredContainers++
-                    } else {
-                        errors++
-                    }
-                }
-            }
-
-            is RemoveBlock -> {
-                undoActions.add(snapshotBlock(level, task.pos))
-                level.setBlock(task.pos, Blocks.AIR.defaultBlockState(), 3)
-                removedBlocks++
-            }
-
-            is RestoreItems -> {
-                val be = level.getBlockEntity(task.pos)
-                if (be !is Container) {
-                    // 容器方块不在了（没被这条回滚恢复，或本来就是空气）——如实报告，不硬造方块
-                    containerMissing++
-                    return
-                }
-                val beKey = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.type)?.toString() ?: "unknown"
-                val beNs = beKey.substringBefore(':')
-                if (beNs != "minecraft" && !includeMachines) {
-                    runtimeMachineSkips.merge(beKey, 1, Int::plus)
-                    return
-                }
-                // ⚠️ 1.20.1 没有 component 系统：还原物品用 `ItemStack.of(tag)`
-                //    直接从 NBT 重建（1.21.x 是 `ItemStack.parse(registry, tag)`，
-                //    返回 Optional，且 component 解析要注册表）。
-                val stack = task.itemTag?.let { ItemStack.of(it) }
-                if (stack == null || stack.isEmpty) {
-                    errors++
-                    return
-                }
-                // diff 记录的 nbt 是当时整组物品的快照，count 可能大于实际拿走的数量，以 amount 为准
-                stack.count = task.amount.coerceAtLeast(1)
-                val toInsert = stack.count
-                val leftover = insertIntoContainer(be, stack)
-                if (leftover <= 0) {
-                    itemsRestored++
-                    undoActions.add(UndoItemsInserted(task.pos.x, task.pos.y, task.pos.z, task.material, toInsert))
-                } else {
-                    if (leftover < toInsert) {
-                        // 只塞进去了一部分，也要按实际塞进去的数量记 journal
-                        undoActions.add(UndoItemsInserted(task.pos.x, task.pos.y, task.pos.z, task.material, toInsert - leftover))
-                    }
-                    unrestoredItems.merge(task.material, leftover, Int::plus)
-                }
-            }
-        }
-    }
-
-    /** 把一叠物品塞进容器：先叠加同类，再放空格。返回塞不下的数量，绝不丢地上。 */
-    private fun insertIntoContainer(container: Container, stack: ItemStack): Int {
-        val remaining = stack.copy()
-        val slotMax = minOf(container.maxStackSize, remaining.maxStackSize)
-
-        // 第一轮：叠加到已有同类
-        for (i in 0 until container.containerSize) {
-            if (remaining.isEmpty) return 0
-            val slot = container.getItem(i)
-            if (slot.isEmpty) continue
-            // ⚠️ 1.20.1：判定「同类物品」用 `isSameItemSameTags`（比 NBT tag）；
-            //    1.21.x 改叫 `isSameItemSameComponents`（比 component）。
-            if (slot.count < slotMax && ItemStack.isSameItemSameTags(slot, remaining)) {
-                val move = minOf(slotMax - slot.count, remaining.count)
-                slot.count += move
-                remaining.count -= move
-            }
-        }
-        // 第二轮：放空格
-        for (i in 0 until container.containerSize) {
-            if (remaining.isEmpty) return 0
-            if (container.getItem(i).isEmpty) {
-                val move = minOf(slotMax, remaining.count)
-                container.setItem(i, remaining.split(move))
-            }
-        }
-        return remaining.count
-    }
-
-    // ---------------- 报告 ----------------
-
-    private fun finishReport() {
-        finished = true
-        val lines = ArrayList<String>()
-        lines += "===== 回滚完成（$dim）====="
-        lines += "还原方块 $restoredBlocks（含容器/数据 $restoredContainers）｜清除放置 $removedBlocks｜恢复物品 $itemsRestored 组"
-        // 结构感知：机器按连通体聚合展示，让服主看清整结构规模而不是逐格噪音
-        val machineTotal = previewMachineComponents.sumOf { it.size }
-        if (machineTotal > 0) {
-            lines += if (includeMachines) {
-                "机器/结构零件按整连通体回滚 $machineTotal 处（结构感知：不做半截回滚）："
-            } else {
-                "跳过机器/结构零件 $machineTotal 处（结构感知：不做半截回滚；要连机器一起回滚加 --include-machines）："
-            }
-            lines += StructureSense.summarizeComponents(previewMachineComponents, includeMachines)
-        }
-        val doubleTotal = previewDoubleBlockSkips.values.sum()
-        if (doubleTotal > 0) {
-            lines += "双格方块（门/床）缺另一半记录，整体跳过 $doubleTotal 处（结构感知：绝不回滚一半）："
-            lines += previewDoubleBlockSkips.entries.take(8).map { (mat, n) -> "  $mat ×$n" }
-        }
-        if (runtimeMachineSkips.isNotEmpty()) {
-            lines += "回滚位置现在是模组机器，跳过 ${runtimeMachineSkips.values.sum()} 处（宁可不回滚也不破坏运转中的机器）："
-            lines += runtimeMachineSkips.entries.take(8).map { (id, n) -> "  $id ×$n" }
-        }
-        if (containerMissing > 0) lines += "容器不存在的物品恢复跳过 $containerMissing 组"
-        if (unrestoredItems.isNotEmpty()) {
-            lines += "容器已满未放回的物品："
-            for ((mat, n) in unrestoredItems.entries.take(5)) lines += "  $mat ×$n"
-        }
-        if (errors > 0) lines += "异常跳过 $errors 处（详见服务端日志）"
-        report = lines
-    }
-
-    private fun finish(lines: List<String>) {
-        finished = true
-        report = lines
-    }
-
-    private fun levelOf(server: MinecraftServer): ServerLevel? {
-        for (l in server.allLevels) {
-            if (l.dimension().location().toString() == dim) return l
-        }
+        commit = journal.finishSteps(id,undo,result)
         return null
     }
 
-    /** 拍下该位置回滚前的方块快照（空气也如实记），undo 据此恢复到「回滚前」。 */
-    private fun snapshotBlock(level: ServerLevel, pos: BlockPos): UndoBlockState {
+    private fun change(level: ServerLevel, pos: BlockPos, row: InspectorDb.QueryRow, undo: Boolean): Boolean {
+        val live = level.getBlockState(pos)
+        if (row.action == Actions.CONTAINER_TAKE) return editSlot(level,pos,row,undo)
+        val state = simple(row) ?: return false
+        if (live.hasBlockEntity() || level.getBlockEntity(pos) != null) return false
+        val remove = (row.action == Actions.PLACE) != undo
+        if (remove && live != state || !remove && live != Blocks.AIR.defaultBlockState()) return false
+        // Do not trigger attached blocks, redstone, inventories, fluids or falling blocks.
+        for (dir in Direction.values()) {
+            val near = pos.relative(dir)
+            if (!level.hasChunkAt(near)) return false
+            val n = level.getBlockState(near)
+            if (!n.isAir && !plain(n)) return false
+        }
+        if (!remove && (!state.canSurvive(level,pos) || level.getEntities(null,AABB(pos)).isNotEmpty())) return false
+        val target = if (remove) Blocks.AIR.defaultBlockState() else state
+        if (!level.setBlock(pos,target,Block.UPDATE_CLIENTS or Block.UPDATE_KNOWN_SHAPE or Block.UPDATE_SUPPRESS_DROPS)) {
+            check(level.getBlockState(pos) == live) { "方块写入结果不确定" }
+            return false
+        }
+        check(level.getBlockState(pos) == target) { "方块写入后状态不一致" }
+        return true
+    }
+
+    private fun editSlot(level: ServerLevel, pos: BlockPos, r: InspectorDb.QueryRow, undo: Boolean): Boolean {
         val state = level.getBlockState(pos)
-        val material = if (state.isAir) "minecraft:air" else Nbt.blockId(state)
-        return UndoBlockState(pos.x, pos.y, pos.z, material, Nbt.blockEntityNbt(level, pos))
+        if (!isStorage(state) || storageKey(state) != r.state) return false
+        val box = level.getBlockEntity(pos) as? Container ?: return false
+        if (level.players().any { player -> player.containerMenu.slots.any { it.container === box } }) return false
+        if (r.slot !in 0 until box.containerSize || r.amount < 1 || r.remaining < 0) return false
+        if (!StackEvidence.allowed(r.material,r.nbt,approved())) return false
+        val tag = Nbt.decode(r.nbt) ?: return false
+        val original = ItemStack.of(tag)
+        fun saved(item: ItemStack) = Nbt.itemNbt(item)
+        // 避免解析器静默丢弃未知字段后用默认物品替换。反向撤销使用相同的约束。
+        if (Nbt.decode(saved(original)) != Nbt.decode(r.nbt)) return false
+        val max = minOf(original.maxStackSize,box.maxStackSize)
+        if (original.isEmpty || Nbt.itemId(original) != r.material || original.count > max ||
+            original.count - r.remaining != r.amount || !box.canPlaceItem(r.slot,original)) return false
+        val expected = if (undo) original.count else r.remaining
+        val current = box.getItem(r.slot)
+        if (expected == 0) {
+            if (!current.isEmpty) return false
+        } else if (current.count != expected || !StackEvidence.sameKind(saved(current),r.nbt) || !ItemStack.isSameItemSameTags(current,original)) return false
+        val count = if (undo) r.remaining else original.count
+        val wanted = if (count == 0) ItemStack.EMPTY else original.copy().also { it.count = count }
+        val toWrite = wanted.copy()
+        if (count > 0 && !StackEvidence.sameKind(saved(toWrite),r.nbt)) return false
+        box.setItem(r.slot,toWrite)
+        box.setChanged()
+        check(ItemStack.matches(wanted,box.getItem(r.slot)) &&
+            (count == 0 || StackEvidence.sameKind(saved(box.getItem(r.slot)),r.nbt))) { "容器写入结果不确定" }
+        return true
     }
 
     companion object {
+        // Deliberately exclude ticking blocks, machines, multipart structures and block entities.
+        private fun approved() = InspectorStore.config.let { it.idSet(it.restorePlainModItems) }
+        private fun plain(s: BlockState) = !s.hasBlockEntity() && s.fluidState.isEmpty &&
+            Nbt.blockId(s).startsWith("minecraft:") && !s.isSignalSource &&
+            (s.block.javaClass == Block::class.java || s.block.javaClass == RotatedPillarBlock::class.java)
 
-        /**
-         * 每条审计记录的处置计划（结构感知装配的中间产物）：
-         * 直接生成任务 / 机器跳过（进连通体聚类）/ 双格方块待配对。
-         */
-        private sealed interface Plan {
-            class Direct(val task: Task) : Plan
-            object MachineSkip : Plan
-            object DoubleHalf : Plan
+        fun storageKey(s: BlockState): String =
+            if (s.block == Blocks.BARREL) s.setValue(net.minecraft.world.level.block.BarrelBlock.OPEN,false).toString()
+            else s.toString()
+
+        fun isStorage(s: BlockState) = s.block == Blocks.BARREL ||
+            (s.block == Blocks.CHEST && s.getValue(net.minecraft.world.level.block.ChestBlock.TYPE) ==
+                net.minecraft.world.level.block.state.properties.ChestType.SINGLE)
+
+        private fun simple(row: InspectorDb.QueryRow): BlockState? {
+            if (row.nbt != null || row.action !in setOf(Actions.BREAK,Actions.PLACE)) return null
+            val id = ResourceLocation.tryParse(row.material) ?: return null
+            val block = BuiltInRegistries.BLOCK.getOptional(id).orElse(null) ?: return null
+            val state = if (row.state == null) {
+                // v1 never recorded the replaced block. Never remove a block on this evidence.
+                if (row.action != Actions.BREAK) return null
+                block.stateDefinition.possibleStates.singleOrNull()
+            } else block.stateDefinition.possibleStates.firstOrNull { it.toString() == row.state }
+            return state?.takeIf { plain(it) && !it.isAir }
         }
 
-        /**
-         * 由审计记录构造回滚任务。在查询线程调用 —— 只碰纯数据（NBT 解码、
-         * 注册表只读查询），不碰世界状态；方块 / 物品的注册名解析也推迟到主线程应用期。
-         *
-         * 装配分三遍：① 逐条分类（[RollbackPolicy]），机器默认跳过并收集快照做连通体聚类，
-         * 双格方块挂起待配对；② 双格方块成对（缺另一半的保守跳过）；
-         * ③ 按记录原序装配任务，配对的两半相邻执行（同一回滚单元）。
-         *
-         * @param rows 查询结果（已是 id 从新到旧），只处理回滚相关的动作
-         */
-        fun create(
-            rows: List<InspectorDb.QueryRow>,
-            includeMachines: Boolean,
-            machineNamespaces: Set<String>,
-            blocksPerSecond: Int,
-            dim: String,
-        ): RollbackJob {
-            val plans = ArrayList<Pair<InspectorDb.QueryRow, Plan>>()
-            val machineCells = ArrayList<StructureSense.Cell>()
-            for (row in rows) {
-                when (row.action) {
-                    Actions.BREAK -> {
-                        val nbt = Nbt.decode(row.nbt)
-                        val category = RollbackPolicy.classify(row.material, nbt, machineNamespaces)
-                        when {
-                            category == RollbackCategory.MACHINE && !includeMachines -> {
-                                machineCells += StructureSense.Cell(
-                                    row.world, row.x, row.y, row.z, row.material, beTypeOf(nbt), row.action,
-                                )
-                                plans += row to Plan.MachineSkip
-                            }
-                            doubleKindOf(row.material) != null -> plans += row to Plan.DoubleHalf
-                            else -> plans += row to Plan.Direct(RestoreBlock(BlockPos(row.x, row.y, row.z), row.material, nbt, category))
-                        }
+        fun create(rows: List<InspectorDb.QueryRow>, includeMachines: Boolean, machineNamespaces: Set<String>,
+                   blocksPerSecond: Int, dim: String, restoreItems: Boolean = false, undoId: Long? = null): RollbackJob {
+            require(!includeMachines) { "机器结构缺少完整状态，禁止自动改写" }
+            val tasks = rows.filter { row ->
+                row.world == dim && row.latest && row.material.substringBefore(':') !in machineNamespaces &&
+                    when (row.action) {
+                        Actions.CONTAINER_TAKE -> restoreItems && row.state != null && row.slot >= 0 &&
+                            row.remaining >= 0 && row.amount > 0 && row.nbt != null &&
+                            StackEvidence.allowed(row.material,row.nbt,approved())
+                        else -> simple(row) != null
                     }
-
-                    Actions.PLACE, Actions.PLACE_FIRE -> {
-                        // 放置类没有 NBT 快照（放置事件也存了 BE，但撤销放置只需清方块）；
-                        // 机器 / 结构零件同样先跳过，避免拆掉产线上仍在运转的一部分
-                        if (RollbackPolicy.classify(row.material, null, machineNamespaces) == RollbackCategory.MACHINE && !includeMachines) {
-                            machineCells += StructureSense.Cell(row.world, row.x, row.y, row.z, row.material, null, row.action)
-                            plans += row to Plan.MachineSkip
-                        } else if (doubleKindOf(row.material) != null) {
-                            plans += row to Plan.DoubleHalf
-                        } else {
-                            plans += row to Plan.Direct(RemoveBlock(BlockPos(row.x, row.y, row.z)))
-                        }
-                    }
-
-                    Actions.CONTAINER_TAKE -> plans += row to Plan.Direct(
-                        RestoreItems(BlockPos(row.x, row.y, row.z), row.material, row.amount, Nbt.decode(row.nbt))
-                    )
-                }
-            }
-
-            // —— 双格方块成对：两半记录都在同一批里才回滚，缺另一半保守跳过（绝不回滚一半） ——
-            val doubleSkips = LinkedHashMap<String, Int>()
-            val partnerOf = HashMap<Int, Int>()
-            val doubleIndices = plans.indices.filter { plans[it].second is Plan.DoubleHalf }
-            if (doubleIndices.isNotEmpty()) {
-                val cells = doubleIndices.map { idx ->
-                    val row = plans[idx].first
-                    StructureSense.Cell(row.world, row.x, row.y, row.z, row.material, null, row.action)
-                }
-                val paired = StructureSense.pairDoubleBlocks(cells) { doubleKindOf(it) }
-                for ((a, b) in paired.pairs) partnerOf[doubleIndices[a]] = doubleIndices[b]
-                for (u in paired.unpaired) doubleSkips.merge(plans[doubleIndices[u]].first.material, 1, Int::plus)
-            }
-
-            // —— 按记录原序装配任务：配对的两半相邻执行（同一回滚单元），缺一半的跳过 ——
-            val tasks = ArrayList<Task>()
-            val emitted = BooleanArray(plans.size)
-            for (i in plans.indices) {
-                if (emitted[i]) continue
-                when (val plan = plans[i].second) {
-                    is Plan.Direct -> {
-                        tasks += plan.task
-                        emitted[i] = true
-                    }
-                    is Plan.MachineSkip -> emitted[i] = true
-                    is Plan.DoubleHalf -> {
-                        emitted[i] = true
-                        val j = partnerOf[i] ?: continue
-                        emitted[j] = true
-                        for (k in listOf(i, j)) {
-                            val row = plans[k].first
-                            val pos = BlockPos(row.x, row.y, row.z)
-                            if (row.action == Actions.BREAK) {
-                                val nbt = Nbt.decode(row.nbt)
-                                tasks += RestoreBlock(pos, row.material, nbt, RollbackPolicy.classify(row.material, nbt, machineNamespaces))
-                            } else {
-                                tasks += RemoveBlock(pos)
-                            }
-                        }
-                    }
-                }
-            }
-
-            val components = StructureSense.clusterMachines(machineCells)
-            return RollbackJob(dim, includeMachines, blocksPerSecond, tasks.toList(), components, doubleSkips)
-        }
-
-        /**
-         * 用 BlockState 属性判定双格方块（结构感知的注册表知识，注入给纯函数）：
-         * 有 `DOUBLE_BLOCK_HALF` 属性（lower/upper）= 门（垂直两格），
-         * 有 `BED_PART` 属性（head/foot）= 床（水平两格）。
-         * 不硬编码方块名列表，模组自定义门 / 床只要复用原版属性就能被识别。
-         */
-        fun doubleKindOf(material: String): StructureSense.DoubleKind? {
-            val rl = ResourceLocation.tryParse(material) ?: return null
-            val block = BuiltInRegistries.BLOCK[rl] ?: return null
-            val state = block.defaultBlockState()
-            return when {
-                state.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF) -> StructureSense.DoubleKind.DOOR
-                state.hasProperty(BlockStateProperties.BED_PART) -> StructureSense.DoubleKind.BED
-                else -> null
-            }
-        }
-
-        /** 方块实体类型 id（NBT 的 `id` 字段），连通体聚类用；无则 null。 */
-        private fun beTypeOf(nbt: CompoundTag?): String? {
-            val id = nbt?.getString("id") ?: return null
-            return id.ifBlank { null }
-        }
-
-        fun blockStateOf(id: String): BlockState? {
-            val rl = ResourceLocation.tryParse(id) ?: return null
-            val block = BuiltInRegistries.BLOCK[rl] ?: return null
-            return block.defaultBlockState()
+            }.distinctBy { Triple(it.x,it.y,it.z) }
+            return RollbackJob(tasks,dim,blocksPerSecond.coerceIn(1,512),rows.size,undoId)
         }
     }
 }

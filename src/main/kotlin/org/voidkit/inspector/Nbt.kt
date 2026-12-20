@@ -50,9 +50,9 @@ object Nbt {
 
     /** 反向解码。 */
     fun decode(bytes: ByteArray?): CompoundTag? {
-        if (bytes == null || bytes.isEmpty()) return null
+        if (bytes == null || bytes.isEmpty() || bytes.size > 4194304) return null
         return runCatching {
-            DataInputStream(ByteArrayInputStream(bytes)).use { NbtIo.read(it) }
+            DataInputStream(ByteArrayInputStream(bytes)).use { input -> NbtIo.read(input).also { check(input.read() == -1) } }
         }.getOrNull()
     }
 
@@ -77,20 +77,9 @@ object Nbt {
         return encode(runCatching { be.saveWithFullMetadata() }.getOrNull())
     }
 
-    /**
-     * 物品的 NBT（附魔、自定义名、整合包物品的私有数据）。
-     *
-     * 只有**带数据**的物品才存 —— 一块普通圆石没有，存了就是浪费。
-     * 返回的是包含 `id`/`count`/`tag` 的完整标签，便于将来回滚重建。
-     *
-     * 1.20.1 没有 component 系统，「有没有数据」看 `stack.tag` 是否为 null / 空。
-     */
+    /** 普通物品也要保留原始堆叠数量和类型，供有条件补物使用。 */
     fun itemNbt(stack: ItemStack): ByteArray? {
         if (stack.isEmpty) return null
-        val t = stack.tag
-        // 只有 count 的裸物品（无 tag）不必存 —— 回滚时按记录的数量重建即可
-        if (t == null || t.isEmpty) return null
         return encode(runCatching { stack.save(CompoundTag()) }.getOrNull())
     }
 }
-

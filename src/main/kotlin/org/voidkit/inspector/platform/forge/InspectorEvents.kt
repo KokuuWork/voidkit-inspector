@@ -11,7 +11,6 @@ import net.minecraft.world.entity.projectile.Fireball
 import net.minecraft.world.level.Explosion
 import net.minecraftforge.event.entity.item.ItemTossEvent
 import net.minecraftforge.event.entity.living.LivingDeathEvent
-import net.minecraftforge.event.entity.player.EntityItemPickupEvent
 import net.minecraftforge.event.entity.player.PlayerContainerEvent
 import net.minecraftforge.event.entity.player.PlayerEvent
 import net.minecraftforge.event.entity.player.PlayerInteractEvent
@@ -51,7 +50,7 @@ class InspectorEvents(private val feature: InspectorFeature) {
     @SubscribeEvent
     fun onBlockPlace(e: BlockEvent.EntityPlaceEvent) {
         val level = e.level as? ServerLevel ?: return
-        feature.onBlockPlace(level, e.pos, e.placedBlock, e.entity)
+        feature.onBlockPlace(level, e.pos, e.placedBlock, e.blockSnapshot.replacedBlock.isAir, e.entity)
     }
 
     @SubscribeEvent
@@ -134,8 +133,8 @@ class InspectorEvents(private val feature: InspectorFeature) {
      *    Forge 没有该字段，必须走 `getItem()`（返回 `ItemEntity`）。
      */
     @SubscribeEvent
-    fun onPickup(e: EntityItemPickupEvent) {
-        feature.onPickup(e.entity, e.item)
+    fun onPickup(e: PlayerEvent.ItemPickupEvent) {
+        feature.onPickup(e.entity, e.stack)
     }
 
     @SubscribeEvent
@@ -151,6 +150,13 @@ class InspectorEvents(private val feature: InspectorFeature) {
     }
 
     companion object {
+        /** 只认有明确世界归属的容器，不能从玩家朝向推测远程仓库的位置。 */
+        fun slotOwner(slot: net.minecraft.world.inventory.Slot): net.minecraft.world.level.block.entity.BlockEntity? {
+            val handler = (slot as? net.minecraftforge.items.SlotItemHandler)?.itemHandler ?: return null
+            return ((handler as? net.minecraftforge.items.wrapper.InvWrapper)?.inv ?: handler) as?
+                net.minecraft.world.level.block.entity.BlockEntity
+        }
+
         /** 幂等守卫：同一 JVM 只注册一次（构造器可能被重复触发）。 */
         @Volatile
         private var registered = false

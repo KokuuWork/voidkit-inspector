@@ -28,7 +28,7 @@ plugins {
 
 group = 'org.voidkit'
 // 与 voidkit 套件其余模块同一规格：<mod>-0.1.0-beta.1+mc<版本>-<加载器>.jar
-version = '0.1.0-beta.1'
+version = '0.1.0-beta.2'
 
 base { archivesName = 'voidkit_inspector' }
 
@@ -102,13 +102,20 @@ dependencies {
     }
 }
 
-// ⚠️ 开发运行时（runServer）从 classes 目录加载本模组，jarJar 的嵌套 jar 不生效，
-//    所以必须把 Kotlin 运行时、SQLite 原生库、core 的类显式补进 run 的 classpath。
+// Forge 需要在 run/mods 发现同版本 core。其嵌套 jar 已携带 Kotlin，避免重复装载。
 afterEvaluate {
     dependencies {
-        additionalRuntimeClasspath "org.jetbrains.kotlin:kotlin-stdlib:${rootProject.ext.kotlinVersion}"
         additionalRuntimeClasspath "org.xerial:sqlite-jdbc:${rootProject.ext.sqliteVersion}"
-        additionalRuntimeClasspath fileTree(dir: 'libs', include: ['voidkit_core-*.jar'])
+    }
+}
+tasks.matching { it.name == 'runServer' }.configureEach {
+    doFirst {
+        if (fileTree('run/mods') { include 'voidkit_core-*.jar' }.isEmpty()) {
+            copy {
+                from fileTree('libs') { include 'voidkit_core-*.jar' }.singleFile
+                into 'run/mods'
+            }
+        }
     }
 }
 
@@ -165,3 +172,8 @@ tasks.matching { it.name == 'reobfJar' }.configureEach {
         ])
     }
 }
+
+// 物品快照测试使用和生产代码一致的 NBT 映射与注册表依赖。
+sourceSets.test.compileClasspath += sourceSets.main.compileClasspath
+sourceSets.test.runtimeClasspath += sourceSets.main.compileClasspath
+dependencies { testRuntimeOnly "org.slf4j:slf4j-api:2.0.1" }
