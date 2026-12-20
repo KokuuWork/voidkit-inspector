@@ -60,7 +60,7 @@ class InspectorDb(
     // ---------------- 查询参数与结果 ----------------
 
     /** 一条查询：所有字段都可空，空的就不做过滤。 */
-    class QuerySpec(
+    data class QuerySpec(
         val world: String? = null,
         val x: Int? = null,
         val y: Int? = null,
