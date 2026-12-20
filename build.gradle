@@ -24,7 +24,7 @@ plugins {
 
 group = 'org.voidkit'
 // 与 voidkit 套件其余模块同一规格：<mod>-0.1.0-beta.1+mc<版本>-<loader>.jar
-version = '0.1.0-beta.2'
+version = '0.1.0-beta.3'
 
 ext {
     // ⚠️ 版本字面量必须是合法语义化版本：Forge 的 mods.toml 拒绝 'beta0.1' 这类
