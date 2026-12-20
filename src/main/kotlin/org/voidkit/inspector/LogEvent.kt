@@ -14,11 +14,15 @@ object Actions {
     const val PLACE_FIRE = 7     // 玩家点火 / 放岩浆（火焰与岩浆的追责日志）
     const val ROLLBACK = 8       // 整链回滚执行（审计回滚操作本身：谁在何时回滚了哪条链）
 
+    const val OPEN = 9           // 打开可定位的方块容器
+    const val STATE_BEFORE = 10
+    const val STATE_AFTER = 11
     val NAMES: Map<Int, String> = mapOf(
         PLACE to "放置", BREAK to "破坏",
         CONTAINER_PUT to "放入", CONTAINER_TAKE to "取出",
         KILL to "击杀", DROP to "丢出", PICKUP to "捡起",
-        PLACE_FIRE to "点火", ROLLBACK to "回滚",
+        PLACE_FIRE to "点火", ROLLBACK to "回滚", OPEN to "打开",
+        STATE_BEFORE to "变化前", STATE_AFTER to "变化后",
     )
 }
 
@@ -46,4 +50,7 @@ class LogEvent(
     val amount: Int,
     /** 序列化后的 NBT（方块实体 / 物品组件），无则 null。 */
     val nbt: ByteArray?,
+    val state: String? = null,
+    val slot: Int = -1,
+    val remaining: Int = -1,
 )

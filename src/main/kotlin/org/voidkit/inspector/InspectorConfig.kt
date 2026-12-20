@@ -148,12 +148,13 @@ class InspectorConfig {
     var maxRollbackRadius: Int = 50
 
     /** 回滚执行速率：每秒最多应用多少个方块操作。分帧执行，大回滚不烧 TPS。 */
-    var rollbackBlocksPerSecond: Int = 2000
+    var rollbackBlocksPerSecond: Int = 512
 
     /**
      * 「机器命名空间」名单：这些模组的无 NBT 方块（线缆、传动件、管道等结构零件）
      * 默认跳过不回滚，避免拆断仍在运转的网络。带 NBT 的模组机器一律默认跳过，与此名单无关。
      */
+    var restorePlainModItems: MutableList<String> = mutableListOf()
     var rollbackMachineNamespaces: MutableList<String> = mutableListOf(
         "create", "mekanism", "ae2", "appliedenergistics2",
         "immersiveengineering", "thermal",
@@ -212,7 +213,8 @@ class InspectorConfig {
         if (purgeBatchSize <= 0) purgeBatchSize = 5000
         if (maxRollbackEvents < 100) maxRollbackEvents = 10000
         if (maxRollbackRadius < 1) maxRollbackRadius = 50
-        if (rollbackBlocksPerSecond < 100) rollbackBlocksPerSecond = 2000
+        rollbackBlocksPerSecond = rollbackBlocksPerSecond.coerceIn(1,512)
+        if (restorePlainModItems == null) restorePlainModItems = mutableListOf()
         if (rollbackMachineNamespaces == null) rollbackMachineNamespaces = mutableListOf(
             "create", "mekanism", "ae2", "appliedenergistics2",
             "immersiveengineering", "thermal",
@@ -266,8 +268,8 @@ object InspectorComments {
         "maxRollbackEvents" to "单次回滚最多处理的审计记录数。预览与执行用同一批数据，防止一次回滚过大拖垮服务器。",
         "maxRollbackRadius" to "单次回滚最大半径（格）。防手滑提交全服回滚。",
         "rollbackBlocksPerSecond" to "回滚执行速率：每秒最多应用多少个方块操作（分帧防雪崩）。",
-        "rollbackMachineNamespaces" to "机器命名空间名单：这些模组的无 NBT 结构零件（线缆/传动件/管道）默认跳过不回滚。\n" +
-            "带 NBT 的模组机器（Create/Mek/AE2 机器等）一律默认跳过，需 --include-machines 显式确认。",
+        "restorePlainModItems" to "可补偿的无附加状态模组材料完整 ID 白名单。默认空。不得填绑定物、存储设备、装备或机器。",
+        "rollbackMachineNamespaces" to "绝不自动改写的命名空间。机器和方块实体不能强制回滚。",
         "rollbackPreviewTtlSeconds" to "预览有效期（秒）。超时后必须重新 preview 才能执行 rollback。",
         "rollbackUndoEnabled" to "回滚撤销（undo）总开关。关掉后 rollback --undo 直接拒绝。",
         "rollbackUndoWindowMinutes" to "回滚撤销时间窗（分钟）：只允许撤销该窗口内执行的回滚，每个回滚只能撤销一次。\n" +

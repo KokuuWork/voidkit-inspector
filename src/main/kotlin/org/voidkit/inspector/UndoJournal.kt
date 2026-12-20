@@ -109,6 +109,7 @@ object UndoCodec {
                 val version = input.readInt()
                 if (version != VERSION) return@runCatching emptyList<UndoAction>()
                 val n = input.readInt()
+                require(n in 0..(bytes.size / 16))
                 repeat(n) {
                     when (input.readByte().toInt()) {
                         TYPE_BLOCK -> {
@@ -116,6 +117,7 @@ object UndoCodec {
                             val material = input.readUTF()
                             val nbt = if (input.readBoolean()) {
                                 val len = input.readInt()
+                                require(len in 0..input.available())
                                 ByteArray(len).also { input.readFully(it) }
                             } else null
                             actions += UndoBlockState(x, y, z, material, nbt)
@@ -126,8 +128,10 @@ object UndoCodec {
                             val amount = input.readInt()
                             actions += UndoItemsInserted(x, y, z, material, amount)
                         }
+                        else -> error("未知动作")
                     }
                 }
+                require(input.available() == 0)
             }
             actions
         }.getOrDefault(emptyList())
@@ -191,12 +195,131 @@ class RollbackJournal(private val dbPath: Path) : AutoCloseable {
                     ")"
             )
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_rj_active ON rollback_journal(undone, id)")
+            initLedger()
         }
     }
 
+    // Kept separate from v1. An older server must never replay a new operation as a blind undo.
+    private fun initLedger() {
+        conn.createStatement().use { st ->
+            st.executeUpdate("CREATE TABLE IF NOT EXISTS vk_jobs (id INTEGER PRIMARY KEY, created INTEGER NOT NULL, " +
+                "actor TEXT NOT NULL, dim TEXT NOT NULL, label TEXT NOT NULL)")
+            st.executeUpdate("CREATE TABLE IF NOT EXISTS vk_steps (event INTEGER PRIMARY KEY, job INTEGER NOT NULL, " +
+                "status TEXT NOT NULL, x INTEGER, y INTEGER, z INTEGER, action INTEGER, mat TEXT, state TEXT, " +
+                "slot INTEGER, remaining INTEGER, amount INTEGER, data BLOB)")
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS vk_job ON vk_steps(job,status)")
+            st.executeQuery("SELECT count(*) FROM vk_steps WHERE status IN ('PREPARED','UNDOING')").use {
+                if (it.next() && it.getInt(1) > 0)
+                    System.err.println("[Inspector] 有 ${it.getInt(1)} 条中断记录，已锁定。请离线核对 vk_steps 和存档，禁止自动重放。")
+            }
+        }
+    }
+
+    private fun <T> transaction(body: () -> T): T {
+        conn.autoCommit = false
+        try {
+            val result = body()
+            conn.commit()
+            return result
+        } catch (e: Throwable) {
+            conn.rollback()
+            throw e
+        } finally {
+            conn.autoCommit = true
+        }
+    }
+
+    // Only the journal worker accesses this connection. Commit intention BEFORE changing the world.
+    fun reserve(db: InspectorDb, rows: List<InspectorDb.QueryRow>, actor: String, dim: String, label: String,
+                undoId: Long?, now: Long = System.currentTimeMillis()) = CompletableFuture.supplyAsync({
+        val current = rows.filter { old ->
+            val fresh = db.query(InspectorDb.QuerySpec(eventId = old.id)).rows.singleOrNull()
+            fresh != null && fresh.latest && fresh.world == dim && sameSnapshot(old, fresh)
+        }
+        transaction {
+            val id = undoId ?: conn.prepareStatement(
+                "INSERT INTO vk_jobs SELECT max(coalesce((SELECT max(id) FROM rollback_journal),0), " +
+                    "coalesce((SELECT max(id) FROM vk_jobs),0))+1,?,?,?,?"
+            ).use { ps ->
+                ps.setLong(1, now)
+                ps.setString(2, actor)
+                ps.setString(3, dim)
+                ps.setString(4, label)
+                ps.executeUpdate()
+                conn.createStatement().use { it.executeQuery("SELECT last_insert_rowid()").use { r -> check(r.next()); r.getLong(1) } }
+            }
+            val sql = if (undoId == null)
+                "INSERT INTO vk_steps(event,job,status,x,y,z,action,mat,state,slot,remaining,amount,data) " +
+                    "VALUES(?,?,'PREPARED',?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event) DO NOTHING"
+            else "UPDATE vk_steps SET status='UNDOING' WHERE event=? AND job=? AND status='APPLIED'"
+            val accepted = conn.prepareStatement(sql).use { ps ->
+                current.filter { row ->
+                    ps.setLong(1,row.id)
+                    ps.setLong(2,id)
+                    if (undoId == null) {
+                        ps.setInt(3,row.x)
+                        ps.setInt(4,row.y)
+                        ps.setInt(5,row.z)
+                        ps.setInt(6,row.action)
+                        ps.setString(7,row.material)
+                        ps.setString(8,row.state)
+                        ps.setInt(9,row.slot)
+                        ps.setInt(10,row.remaining)
+                        ps.setInt(11,row.amount)
+                        ps.setBytes(12,row.nbt)
+                    }
+                    ps.executeUpdate() == 1
+                }
+            }
+            id to accepted
+        }
+    }, executor)
+
+    private fun sameSnapshot(a: InspectorDb.QueryRow, b: InspectorDb.QueryRow) =
+        a.id == b.id && a.world == b.world && a.x == b.x && a.y == b.y && a.z == b.z &&
+        a.action == b.action && a.material == b.material && a.state == b.state &&
+        a.slot == b.slot && a.remaining == b.remaining && a.amount == b.amount && a.nbt.contentEquals(b.nbt)
+
+    fun undoRows(job: Long?, windowMs: Long, now: Long = System.currentTimeMillis()) =
+        CompletableFuture.supplyAsync({
+            val sql = "SELECT j.id,j.created,j.dim,s.event,s.x,s.y,s.z,s.action,s.mat,s.state,s.slot,s.remaining,s.amount,s.data " +
+                "FROM vk_jobs j JOIN vk_steps s ON s.job=j.id WHERE s.status='APPLIED' AND j.id=" +
+                (if (job == null) "(SELECT max(job) FROM vk_steps WHERE status='APPLIED')" else "?") +
+                " ORDER BY s.event ASC"
+            conn.prepareStatement(sql).use { ps ->
+                if (job != null) ps.setLong(1,job)
+                ps.executeQuery().use { r ->
+                    var id = 0L
+                    val rows = mutableListOf<InspectorDb.QueryRow>()
+                    while (r.next()) {
+                        require(now - r.getLong(2) in 0..windowMs) { "已超出撤销窗口" }
+                        id = r.getLong(1)
+                        rows += InspectorDb.QueryRow(r.getLong(4),0,r.getString(3),r.getInt(5),r.getInt(6),r.getInt(7),
+                            "",null,0,r.getInt(8),r.getString(9),r.getInt(13),r.getBytes(14),r.getString(10),r.getInt(11),r.getInt(12))
+                    }
+                    id to rows
+                }
+            }
+        },executor)
+
+    fun finishSteps(id: Long, undo: Boolean, results: Map<Long,Boolean>) = CompletableFuture.runAsync({
+        transaction {
+            val expected = if (undo) "UNDOING" else "PREPARED"
+            conn.prepareStatement("UPDATE vk_steps SET status=? WHERE job=? AND event=? AND status=?").use { ps ->
+                for ((event,changed) in results) {
+                    ps.setString(1, if (undo) (if (changed) "UNDONE" else "APPLIED") else (if (changed) "APPLIED" else "SKIPPED"))
+                    ps.setLong(2,id)
+                    ps.setLong(3,event)
+                    ps.setString(4,expected)
+                    check(ps.executeUpdate() == 1)
+                }
+            }
+        }
+    },executor)
+
     override fun close() {
         executor.shutdown()
-        runCatching { executor.awaitTermination(4, TimeUnit.SECONDS) }
+        runCatching { executor.awaitTermination(1, TimeUnit.DAYS) }
         if (::conn.isInitialized) runCatching { conn.close() }
     }
 
@@ -303,7 +426,7 @@ class RollbackJournal(private val dbPath: Path) : AutoCloseable {
     private fun openConnection(): Connection {
         val cfg = SQLiteConfig()
         cfg.setJournalMode(SQLiteConfig.JournalMode.WAL)
-        cfg.setSynchronous(SQLiteConfig.SynchronousMode.NORMAL)
+        cfg.setSynchronous(SQLiteConfig.SynchronousMode.FULL)
         cfg.setBusyTimeout(5000)
         val ds = SQLiteDataSource(cfg)
         ds.url = "jdbc:sqlite:${dbPath.toAbsolutePath()}"

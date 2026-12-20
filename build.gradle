@@ -24,7 +24,7 @@ plugins {
 
 group = 'org.voidkit'
 // 与 voidkit 套件其余模块同一规格：<mod>-0.1.0-beta.1+mc<版本>-<loader>.jar
-version = '0.1.0-beta.1'
+version = '0.1.0-beta.2'
 
 ext {
     // ⚠️ 版本字面量必须是合法语义化版本：Forge 的 mods.toml 拒绝 'beta0.1' 这类
@@ -155,3 +155,7 @@ jar {
         ])
     }
 }
+
+// 物品快照测试使用和生产代码一致的 NBT 映射与注册表依赖。
+sourceSets.test.compileClasspath += sourceSets.main.compileClasspath
+sourceSets.test.runtimeClasspath += sourceSets.main.compileClasspath

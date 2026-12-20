@@ -33,9 +33,9 @@ object Nbt {
 
     /** 反向解码。 */
     fun decode(bytes: ByteArray?): CompoundTag? {
-        if (bytes == null || bytes.isEmpty()) return null
+        if (bytes == null || bytes.isEmpty() || bytes.size > 4194304) return null
         return runCatching {
-            DataInputStream(ByteArrayInputStream(bytes)).use { NbtIo.read(it) }
+            DataInputStream(ByteArrayInputStream(bytes)).use { input -> NbtIo.read(input).also { check(input.read() == -1) } }
         }.getOrNull()
     }
 
@@ -60,11 +60,11 @@ object Nbt {
     /**
      * 物品组件的 NBT（附魔、自定义名、整合包物品的私有数据）。
      *
-     * 只有**带组件**的物品才存 —— 一块普通圆石没有组件，存了就是浪费。
+     * 即使组件为空也保存标识与数量。
      * 返回的是包含 `id`/`count`/`components` 的完整标签，便于将来回滚重建。
      */
     fun itemNbt(stack: ItemStack, registry: HolderLookup.Provider): ByteArray? {
-        if (stack.components.isEmpty()) return null
+        if (stack.isEmpty) return null
         // save 返回 Tag（实际是 CompoundTag），先收敛成 CompoundTag 再编码
         val tag = runCatching { stack.save(registry) }.getOrNull() as? CompoundTag ?: return null
         return encode(tag)

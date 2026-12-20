@@ -2,7 +2,8 @@ package org.voidkit.inspector
 
 import org.sqlite.SQLiteConfig
 import org.sqlite.SQLiteDataSource
-import org.voidkit.core.VoidkitCore
+import java.util.logging.Logger
+import java.util.logging.Level
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.Connection
@@ -73,6 +74,7 @@ class InspectorDb(
         val until: Long? = null,
         val limit: Int = 20,
         val beforeId: Long? = null,
+        val eventId: Long? = null,
     )
 
     class QueryRow(
@@ -89,6 +91,10 @@ class InspectorDb(
         val material: String,
         val amount: Int,
         val nbt: ByteArray?,
+        val state: String? = null,
+        val slot: Int = -1,
+        val remaining: Int = -1,
+        val latest: Boolean = true,
     )
 
     class QueryResult(
@@ -139,7 +145,7 @@ class InspectorDb(
     private val readConnLocal = ThreadLocal<Connection>()
     private val readConns = CopyOnWriteArrayList<Connection>()
 
-    private val LOG get() = VoidkitCore.LOG
+    private val LOG = Logger.getLogger("voidkit.inspector")
 
     // ---------------- 生命周期 ----------------
 
@@ -148,17 +154,26 @@ class InspectorDb(
         val dir = dbPath.toAbsolutePath().parent ?: return
         Files.createDirectories(dir)
         writerConn = openConnection()
-        initSchema(writerConn)
+        try {
+            writerConn.autoCommit = false
+            initSchema(writerConn)
+            writerConn.commit()
+            writerConn.autoCommit = true
+        } catch (e: Exception) {
+            runCatching { writerConn.rollback() }
+            writerConn.close()
+            throw e
+        }
         writer = Thread({ writerLoop() }, "voidkit-inspector-writer").apply { isDaemon = true }
         writer.start()
-        LOG.info("审计数据库就绪：{}", dbPath.toAbsolutePath())
+        LOG.info("审计数据库就绪 ${dbPath.toAbsolutePath()}")
     }
 
     override fun close() {
         running.set(false)
         if (::writer.isInitialized) {
             writer.interrupt()
-            runCatching { writer.join(8000) }
+            runCatching { writer.join() }
         }
         if (::writerConn.isInitialized) runCatching { writerConn.close() }
         readConns.forEach { runCatching { it.close() } }
@@ -170,13 +185,17 @@ class InspectorDb(
 
     /** 主线程唯一要调的方法：入队。满了丢并计数，永不阻塞。 */
     fun offer(e: LogEvent): Boolean {
-        if (queue.offer(e)) {
+        if (running.get() && queue.offer(e)) {
             queued.incrementAndGet()
             return true
         }
         dropped.incrementAndGet()
         return false
     }
+
+    fun markGap() { dropped.incrementAndGet() }
+
+    fun completeHistory() = running.get() && writer.isAlive && dropped.get() == 0L
 
     fun stats(): Map<String, Long> = mapOf(
         "queued" to queued.get(),
@@ -219,12 +238,11 @@ class InspectorDb(
                 drainPurge()
             }
         } catch (t: Throwable) {
-            if (running.get()) LOG.error("审计写线程异常退出", t)
+            if (running.get()) LOG.log(Level.SEVERE, "审计写线程异常退出", t)
         } finally {
             // 关服前的最后一次机会：清空队列
-            val tail = ArrayList<LogEvent>()
-            queue.drainTo(tail)
-            if (tail.isNotEmpty()) writeBatch(tail)
+            val tail = ArrayList<LogEvent>(batchSize)
+            while (queue.drainTo(tail, batchSize) > 0) { writeBatch(tail); tail.clear() }
             drainPurge()
         }
     }
@@ -236,21 +254,29 @@ class InspectorDb(
             writerConn.prepareStatement(
                 "INSERT INTO events(time,dim,x,y,z,actor,action,mat,amount,data,source) VALUES(?,?,?,?,?,?,?,?,?,?,?)"
             ).use { ps ->
-                for (e in batch) {
-                    ps.setLong(1, e.time)
-                    ps.setInt(2, dimensionIdForWrite(e.world))
-                    ps.setInt(3, e.x)
-                    ps.setInt(4, e.y)
-                    ps.setInt(5, e.z)
-                    ps.setInt(6, actorIdForWrite(e.actorName, e.actorUuid, e.source.id))
-                    ps.setInt(7, e.action)
-                    ps.setInt(8, materialIdForWrite(e.material))
-                    ps.setInt(9, e.amount)
-                    if (e.nbt != null) ps.setBytes(10, e.nbt) else ps.setNull(10, Types.BLOB)
-                    ps.setInt(11, e.source.id)
-                    ps.addBatch()
+                writerConn.prepareStatement(
+                    "INSERT INTO vk_event_info(event_id,uuid,state,slot,remaining) VALUES(last_insert_rowid(),?,?,?,?)"
+                ).use { info ->
+                    for (e in batch) {
+                        ps.setLong(1, e.time)
+                        ps.setInt(2, dimensionIdForWrite(e.world))
+                        ps.setInt(3, e.x)
+                        ps.setInt(4, e.y)
+                        ps.setInt(5, e.z)
+                        ps.setInt(6, actorIdForWrite(e.actorName, e.actorUuid, e.source.id))
+                        ps.setInt(7, e.action)
+                        ps.setInt(8, materialIdForWrite(e.material))
+                        ps.setInt(9, e.amount)
+                        if (e.nbt != null) ps.setBytes(10, e.nbt) else ps.setNull(10, Types.BLOB)
+                        ps.setInt(11, e.source.id)
+                        check(ps.executeUpdate() == 1)
+                        info.setString(1, e.actorUuid)
+                        info.setString(2, e.state)
+                        info.setInt(3, e.slot)
+                        info.setInt(4, e.remaining)
+                        check(info.executeUpdate() == 1)
+                    }
                 }
-                ps.executeBatch()
             }
             writerConn.commit()
             written.addAndGet(batch.size.toLong())
@@ -262,7 +288,8 @@ class InspectorDb(
             dimId.clear(); dimName.clear()
             matId.clear(); matName.clear()
             actorId.clear(); actorName.clear(); actorUuid.clear()
-            LOG.error("审计写库失败，丢弃 {} 条", batch.size, t)
+            dropped.addAndGet(batch.size.toLong())
+            LOG.log(Level.SEVERE,"审计写库失败，丢弃 ${batch.size} 条",t)
         } finally {
             runCatching { writerConn.autoCommit = true }
         }
@@ -271,7 +298,7 @@ class InspectorDb(
     /** 写线程空闲时消费清理任务。 */
     private fun drainPurge() {
         val cutoff = purgeCutoff.getAndSet(0)
-        if (cutoff > 0) runPurge(cutoff)
+        if (cutoff > 0 && running.get()) runCatching { runPurge(cutoff) }.onFailure { LOG.log(Level.SEVERE, "清理审计记录失败", it) }
     }
 
     /** 分批删除过期记录，每轮最多做 50ms，避免卡住写线程。 */
@@ -289,7 +316,7 @@ class InspectorDb(
             total += n
             if (n < purgeBatchSize) break
         }
-        if (total > 0) LOG.info("审计：已清理过期记录 {} 条", total)
+        if (total > 0) LOG.info("已清理过期记录 $total 条")
         // 被时间盒打断时把任务放回，下轮接着清
         if (total >= purgeBatchSize) purgeCutoff.set(cutoff)
     }
@@ -315,7 +342,7 @@ class InspectorDb(
                     ps.setString(2, uuid)
                     ps.setInt(3, kind)
                     ps.executeUpdate()
-                    ps.generatedKeys.use { rs -> if (rs.next()) rs.getInt(1) else -1 }
+                    ps.generatedKeys.use { rs -> if (rs.next()) rs.getInt(1) else error("字典写入未返回 id") }
                 }
             }
         }.also {
@@ -331,7 +358,7 @@ class InspectorDb(
         ).use { ps ->
             ps.setString(1, name)
             ps.executeUpdate()
-            ps.generatedKeys.use { rs -> if (rs.next()) rs.getInt(1) else -1 }
+            ps.generatedKeys.use { rs -> if (rs.next()) rs.getInt(1) else error("字典写入未返回 id") }
         }
 
     private fun selectId(table: String, name: String): Int? =
@@ -396,13 +423,17 @@ class InspectorDb(
         }
         if (q.since != null) { where += "e.time>=?"; args += q.since }
         if (q.until != null) { where += "e.time<=?"; args += q.until }
+        if (q.eventId != null) { where += "e.id=?"; args += q.eventId }
         if (q.beforeId != null) { where += "e.id<?"; args += q.beforeId }
 
         val whereSql = if (where.isEmpty()) "" else " WHERE " + where.joinToString(" AND ")
         val limit = q.limit.coerceIn(1, 500)
         // 多取一条用来判断「是否还有下一页」，省一次 COUNT
-        val sql = "SELECT e.id,e.time,e.dim,e.x,e.y,e.z,e.actor,e.action,e.mat,e.amount,e.data,e.source" +
-            " FROM events e" + whereSql + " ORDER BY e.id DESC LIMIT " + (limit + 1)
+        val sql = "SELECT e.id,e.time,e.dim,e.x,e.y,e.z,e.actor,e.action,e.mat,e.amount,e.data,e.source," +
+            "CASE WHEN i.event_id IS NULL THEN a.uuid ELSE i.uuid END,i.state,i.slot,i.remaining," +
+            "NOT EXISTS (SELECT 1 FROM events n WHERE n.dim=e.dim AND n.x=e.x AND n.y=e.y AND n.z=e.z " +
+            "AND n.id>e.id AND n.action IN (0,1,2,3,7,10,11))" +
+            " FROM events e LEFT JOIN vk_event_info i ON i.event_id=e.id LEFT JOIN actor a ON a.id=e.actor" + whereSql + " ORDER BY e.id DESC LIMIT " + (limit + 1)
 
         val rows = ArrayList<QueryRow>()
         var nextCursor: Long? = null
@@ -418,7 +449,7 @@ class InspectorDb(
                 var n = 0
                 while (rs.next()) {
                     if (n == limit) {
-                        nextCursor = rs.getLong(1)
+                        nextCursor = rows.last().id
                         break
                     }
                     rows += QueryRow(
@@ -429,12 +460,16 @@ class InspectorDb(
                         y = rs.getInt(5),
                         z = rs.getInt(6),
                         actor = actorNameOf(rs.getInt(7)),
-                        actorUuid = actorUuid[rs.getInt(7)],
+                        actorUuid = rs.getString(13),
                         source = rs.getInt(12),
                         action = rs.getInt(8),
                         material = matNameOf(rs.getInt(9)),
                         amount = rs.getInt(10),
                         nbt = rs.getBytes(11),
+                        state = rs.getString(14),
+                        slot = rs.getString(15)?.toIntOrNull() ?: -1,
+                        remaining = rs.getString(16)?.toIntOrNull() ?: -1,
+                        latest = rs.getBoolean(17),
                     )
                     n++
                 }
@@ -485,6 +520,13 @@ class InspectorDb(
                     "source INTEGER NOT NULL" +
                     ")"
             )
+            st.executeUpdate("CREATE TABLE IF NOT EXISTS vk_event_info (" +
+                "event_id INTEGER PRIMARY KEY, uuid TEXT, state TEXT, slot INTEGER NOT NULL, remaining INTEGER NOT NULL)")
+            st.executeUpdate("CREATE TRIGGER IF NOT EXISTS vk_event_cleanup AFTER DELETE ON events " +
+                "BEGIN DELETE FROM vk_event_info WHERE event_id=old.id; END")
+            // Reject incompatible existing tables before accepting events. Never replace an old DB.
+            st.executeQuery("SELECT e.id,e.time,e.dim,e.x,e.y,e.z,e.actor,e.action,e.mat,e.amount,e.data,e.source," +
+                "a.uuid,a.kind,a.name,i.event_id,i.uuid,i.state,i.slot,i.remaining FROM events e,actor a,vk_event_info i LIMIT 0").close()
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ev_point ON events(dim,x,y,z,id)")
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ev_area ON events(dim,x,z,id)")
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ev_actor ON events(actor,id)")
